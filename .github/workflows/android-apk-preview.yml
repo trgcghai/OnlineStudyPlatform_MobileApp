@@ -1,0 +1,203 @@
+name: Android APK Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-release-main
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build E-Learning Learner Android APK
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL }}
+
+    steps:
+      - name: Validate API URL configuration
+        shell: bash
+        run: |
+          if [[ -z "$EXPO_PUBLIC_API_URL" ]]; then
+            echo "::error::Set the EXPO_PUBLIC_API_URL Actions repository variable before building."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prebuild native Android project
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Build Android APK (arm64-v8a)
+        working-directory: android
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
+
+      - name: Sign release APK & compute release metadata
+        id: prepare_apk
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          apk_source="android/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$apk_source" ]]; then
+            echo "::error::Could not find APK at $apk_source"
+            exit 1
+          fi
+
+          app_name="$(node -p "require('./app.json').expo.name")"
+          app_version="$(node -p "require('./app.json').expo.version")"
+          apk_name="$(printf '%s' "$app_name" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g').apk"
+          release_tag="v${app_version}-build.${GITHUB_RUN_NUMBER}"
+          if [[ "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]]; then
+            release_tag="${release_tag}.${GITHUB_RUN_ATTEMPT}"
+          fi
+
+          out_apk="$RUNNER_TEMP/$apk_name"
+          cp "$apk_source" "$out_apk"
+
+          configured_secrets=0
+          for value in "$ANDROID_KEYSTORE_BASE64" "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD"; do
+            if [[ -n "$value" ]]; then
+              configured_secrets=$((configured_secrets + 1))
+            fi
+          done
+
+          if [[ "$configured_secrets" -ne 0 && "$configured_secrets" -ne 4 ]]; then
+            echo "::error::Configure all four Android signing secrets, or remove all four to use preview signing."
+            exit 1
+          elif [[ "$configured_secrets" -eq 4 ]]; then
+            keystore_path="$RUNNER_TEMP/learner-release.p12"
+            aligned_apk="$RUNNER_TEMP/learner-release-aligned.apk"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
+
+            build_tools_dir="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+            "$build_tools_dir/zipalign" -f -p 4 "$out_apk" "$aligned_apk"
+            "$build_tools_dir/apksigner" sign \
+              --ks "$keystore_path" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$out_apk" \
+              "$aligned_apk"
+            "$build_tools_dir/apksigner" verify --verbose "$out_apk"
+            rm -f "$keystore_path" "$aligned_apk"
+            signing_mode="Release keystore (V2/V3 verified)"
+          else
+            signing_mode="Preview signing (configure all four ANDROID_KEYSTORE_* secrets for a stable signing identity)"
+          fi
+
+          sha256sum "$out_apk" | awk '{print $1}' > "$RUNNER_TEMP/$apk_name.sha256"
+          apk_sha256="$(cat "$RUNNER_TEMP/$apk_name.sha256")"
+          commit_subject="$(git log -1 --pretty=%s)"
+
+          {
+            printf 'release_tag=%s\n' "$release_tag"
+            printf 'app_name=%s\n' "$app_name"
+            printf 'app_version=%s\n' "$app_version"
+            printf 'apk_name=%s\n' "$apk_name"
+            printf 'signing_mode=%s\n' "$signing_mode"
+            printf 'apk_sha256=%s\n' "$apk_sha256"
+            printf 'commit_subject=%s\n' "$commit_subject"
+          } >> "$GITHUB_OUTPUT"
+
+          ls -lh "$out_apk"
+
+      - name: Create versioned GitHub Release (marked Latest)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.prepare_apk.outputs.release_tag }}
+          APP_NAME: ${{ steps.prepare_apk.outputs.app_name }}
+          APP_VERSION: ${{ steps.prepare_apk.outputs.app_version }}
+          APK_NAME: ${{ steps.prepare_apk.outputs.apk_name }}
+          COMMIT_SUBJECT: ${{ steps.prepare_apk.outputs.commit_subject }}
+          SIGNING_MODE: ${{ steps.prepare_apk.outputs.signing_mode }}
+          APK_SHA256: ${{ steps.prepare_apk.outputs.apk_sha256 }}
+        run: |
+          tag="$RELEASE_TAG"
+          apk_name="$APK_NAME"
+          apk_file="$RUNNER_TEMP/$apk_name"
+          sha_file="$RUNNER_TEMP/$apk_name.sha256"
+          short_sha="${GITHUB_SHA:0:12}"
+          notes=$(printf '**%s %s** Android APK built from `main`.\n\n- **Change:** %s\n- **Commit:** `%s`\n- **Signature:** %s\n- **SHA-256:** `%s`\n- **API URL:** `%s`\n- **Architecture:** `arm64-v8a`\n\nInstall `%s` on an Android device.' \
+            "$APP_NAME" \
+            "$APP_VERSION" \
+            "$COMMIT_SUBJECT" \
+            "$short_sha" \
+            "$SIGNING_MODE" \
+            "$APK_SHA256" \
+            "$EXPO_PUBLIC_API_URL" \
+            "$apk_name")
+
+          gh release create "$tag" "$apk_file" "$sha_file" \
+            --target "$GITHUB_SHA" \
+            --title "$APP_NAME Android $tag" \
+            --notes "$notes" \
+            --latest
+
+      - name: Upload APK as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Learner-${{ steps.prepare_apk.outputs.release_tag }}
+          path: |
+            ${{ runner.temp }}/${{ steps.prepare_apk.outputs.apk_name }}
+            ${{ runner.temp }}/${{ steps.prepare_apk.outputs.apk_name }}.sha256
+          retention-days: 14
+
+      - name: Write APK download summary
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.prepare_apk.outputs.release_tag }}
+          APP_NAME: ${{ steps.prepare_apk.outputs.app_name }}
+          SIGNING_MODE: ${{ steps.prepare_apk.outputs.signing_mode }}
+          APK_SHA256: ${{ steps.prepare_apk.outputs.apk_sha256 }}
+          APK_NAME: ${{ steps.prepare_apk.outputs.apk_name }}
+        run: |
+          tag="$RELEASE_TAG"
+          apk_name="$APK_NAME"
+          latest_url="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/$apk_name"
+          versioned_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/$apk_name"
+          release_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+          {
+            printf -- '## %s · Android APK Release (%s)\n\n' "$APP_NAME" "$tag"
+            printf -- '- **Commit:** `%s`\n' "${GITHUB_SHA:0:12}"
+            printf -- '- **Signature:** %s\n' "$SIGNING_MODE"
+            printf -- '- **SHA-256:** `%s`\n' "$APK_SHA256"
+            printf -- '- **Download this build:** [%s](%s)\n' "$apk_name" "$versioned_url"
+            printf -- '- **Always latest:** [%s](%s)\n' "$apk_name" "$latest_url"
+            printf -- '- **GitHub Release:** [%s](%s)\n' "$tag" "$release_url"
+          } >> "$GITHUB_STEP_SUMMARY"
